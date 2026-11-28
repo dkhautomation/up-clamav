@@ -19,7 +19,10 @@ class TC(testcase.TestCase):
     def setUpClass(cls):
         super(TC, cls).setUpClass()
 
-        TC.testpaths = list(TC.path_build.glob('unit_tests/input/clamav_hdb_scanfiles/clam*')) # A list of Path()'s of each of our generated test files
+        TC.path_testfiles = (
+            TC.path_build / 'unit_tests' / 'input' / 'clamav_hdb_scanfiles'
+        )
+        TC.testpaths = list(TC.path_testfiles.glob('clam*'))
 
     @classmethod
     def tearDownClass(cls):
@@ -59,13 +62,12 @@ class TC(testcase.TestCase):
             "ClamAV-Test-Icon-IScab;Engine:52-1000,Target:1,IconGroup2:iscab-grp2;(0);0:4d5a\n"
         )
 
-        testfiles = ' '.join([str(testpath) for testpath in TC.testpaths])
         command = '{valgrind} {valgrind_args} {clamscan} -d {path_ldb} -d {path_idb} {testfiles}'.format(
             valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
             clamscan=TC.clamscan,
             path_ldb=TC.path_tmp / 'icon.ldb',
             path_idb=TC.path_tmp / 'icon.idb',
-            testfiles=testfiles,
+            testfiles=TC.path_testfiles,
         )
         output = self.execute_command(command)
 
@@ -110,7 +112,7 @@ class TC(testcase.TestCase):
 
         assert output.ec == 0
 
-        expected_results = ['OK']
+        expected_results = [testcase.CLEAN_SCAN_RESULT]
 
         # The alert sig files are all given the signature name, so we can verify that the correct sigs were found.
         # We need only to trim off the extension and say "FOUND" for the alerting sigs.
@@ -211,7 +213,7 @@ class TC(testcase.TestCase):
             'trust_plus_mal.zip: ClamAV-Test-File.UNOFFICIAL FOUND',
             'trust_plus_mal2.zip: ClamAV-Test-File.UNOFFICIAL FOUND',
         ]
-        unexpected_results = ['OK']
+        unexpected_results = [testcase.CLEAN_SCAN_RESULT]
 
         self.verify_output(output.out, expected=expected_results, unexpected=unexpected_results)
 
@@ -237,7 +239,7 @@ class TC(testcase.TestCase):
             'iso_normal.logo.iso: logo.png.UNOFFICIAL FOUND',
             'iso_no_joliet.logo.iso: logo.png.UNOFFICIAL FOUND',
         ]
-        unexpected_results = ['OK']
+        unexpected_results = [testcase.CLEAN_SCAN_RESULT]
 
         self.verify_output(output.out, expected=expected_results, unexpected=unexpected_results)
 
