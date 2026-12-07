@@ -34,6 +34,8 @@
 #include "inflate64.h"
 #include "lzma_iface.h"
 
+#define XAR_TOC_INFLATE_CHUNK_SIZE (64 * 1024)
+
 /*
    xar_cleanup_temp_file - cleanup after cli_gentempfd
    parameters:
@@ -408,6 +410,124 @@ static int xar_hash_check(int hash, const void *result, const void *expected)
     return memcmp(result, expected, len);
 }
 
+static cl_error_t xar_inflate_toc(cli_ctx *ctx, const unsigned char *compressed_toc, size_t compressed_length,
+                                  char **toc_out, size_t *toc_length_out)
+{
+    cl_error_t ret = CL_SUCCESS;
+    z_stream strm;
+    char *toc                = NULL;
+    size_t capacity          = XAR_TOC_INFLATE_CHUNK_SIZE;
+    size_t toc_length        = 0;
+    bool inflate_initialized = false;
+
+    memset(&strm, 0, sizeof(strm));
+
+    if (compressed_length > UINT_MAX) {
+        cli_dbgmsg("cli_scanxar: Compressed TOC is too large for zlib.\n");
+        return CL_EFORMAT;
+    }
+
+    toc = cli_max_malloc(capacity);
+    if (toc == NULL) {
+        cli_dbgmsg("cli_scanxar: Failed to allocate the initial TOC buffer.\n");
+        return CL_EMEM;
+    }
+
+    strm.next_in  = (unsigned char *)compressed_toc;
+    strm.avail_in = (uInt)compressed_length;
+
+    if (inflateInit(&strm) != Z_OK) {
+        cli_dbgmsg("cli_scanxar: inflateInit failed.\n");
+        ret = CL_EFORMAT;
+        goto done;
+    }
+    inflate_initialized = true;
+
+    while (true) {
+        uInt avail_in_before;
+        uInt output_available;
+        size_t produced;
+        int zret;
+
+        output_available = (uInt)(capacity - toc_length - 1);
+        strm.next_out    = (unsigned char *)toc + toc_length;
+        strm.avail_out   = output_available;
+        avail_in_before  = strm.avail_in;
+
+        zret     = inflate(&strm, Z_NO_FLUSH);
+        produced = output_available - strm.avail_out;
+
+        if (toc_length > SIZE_MAX - produced) {
+            cli_dbgmsg("cli_scanxar: Decompressed TOC length overflow.\n");
+            ret = CL_EFORMAT;
+            goto done;
+        }
+        toc_length += produced;
+
+        ret = cli_checklimits("cli_scanxar", ctx, toc_length, 0, 0);
+        if (ret != CL_SUCCESS) {
+            goto done;
+        }
+
+        if (zret == Z_STREAM_END) {
+            break;
+        }
+        if (zret != Z_OK) {
+            cli_dbgmsg("cli_scanxar: inflate failed with status %d.\n", zret);
+            ret = CL_EFORMAT;
+            goto done;
+        }
+        if (produced == 0 && strm.avail_in == avail_in_before) {
+            cli_dbgmsg("cli_scanxar: inflate made no progress before reaching the end of the TOC stream.\n");
+            ret = CL_EFORMAT;
+            goto done;
+        }
+
+        if (strm.avail_out == 0) {
+            char *new_toc;
+            size_t new_capacity;
+
+            if (capacity == CLI_MAX_ALLOCATION) {
+                cli_dbgmsg("cli_scanxar: Decompressed TOC exceeds the internal allocation limit.\n");
+                ret = CL_EFORMAT;
+                goto done;
+            }
+
+            new_capacity = capacity + XAR_TOC_INFLATE_CHUNK_SIZE;
+            if (new_capacity < capacity || new_capacity > CLI_MAX_ALLOCATION) {
+                new_capacity = CLI_MAX_ALLOCATION;
+            }
+
+            new_toc = cli_max_realloc(toc, new_capacity);
+            if (new_toc == NULL) {
+                cli_dbgmsg("cli_scanxar: Failed to grow the TOC buffer.\n");
+                ret = CL_EMEM;
+                goto done;
+            }
+            toc      = new_toc;
+            capacity = new_capacity;
+        }
+    }
+
+    if (inflateEnd(&strm) != Z_OK) {
+        cli_dbgmsg("cli_scanxar: inflateEnd failed.\n");
+        ret = CL_EFORMAT;
+        goto done;
+    }
+    inflate_initialized = false;
+
+    toc[toc_length] = '\0';
+    *toc_out        = toc;
+    *toc_length_out = toc_length;
+    toc             = NULL;
+
+done:
+    if (inflate_initialized)
+        inflateEnd(&strm);
+    free(toc);
+    return ret;
+}
+
 /*
   cli_scanxar - scan an xar archive.
   Parameters:
@@ -427,15 +547,14 @@ int cli_scanxar(cli_ctx *ctx)
     size_t length, offset, size, at;
     int encoding;
     z_stream strm;
-    char *toc, *tmpname = NULL;
+    char *toc = NULL, *tmpname = NULL;
+    size_t toc_length       = 0;
     xmlTextReaderPtr reader = NULL;
     int a_hash, e_hash;
     unsigned char *a_cksum = NULL, *e_cksum = NULL;
     void *a_hash_ctx = NULL, *e_hash_ctx = NULL;
     char e_hash_result[SHA1_HASH_SIZE];
     char a_hash_result[SHA1_HASH_SIZE];
-
-    memset(&strm, 0x00, sizeof(z_stream));
 
     /* retrieve xar header */
     if (fmap_readn(ctx->fmap, &hdr, 0, sizeof(hdr)) != sizeof(hdr)) {
@@ -463,46 +582,39 @@ int cli_scanxar(cli_ctx *ctx)
     /* cli_dbgmsg("hdr.toc_length_decompressed %lu\n", hdr.toc_length_decompressed); */
     /* cli_dbgmsg("hdr.chksum_alg %i\n", hdr.chksum_alg); */
 
-    /* Uncompress TOC */
-    strm.next_in = (unsigned char *)fmap_need_off_once(ctx->fmap, hdr.size, hdr.toc_length_compressed);
-    if (strm.next_in == NULL) {
-        cli_dbgmsg("cli_scanxar: fmap_need_off_once fails on TOC.\n");
-        return CL_EREAD;
-    }
-    strm.avail_in = hdr.toc_length_compressed;
-    toc           = cli_max_malloc(hdr.toc_length_decompressed + 1);
-    if (toc == NULL) {
-        cli_dbgmsg("cli_scanxar: cli_max_malloc fails on TOC decompress buffer.\n");
-        return CL_EMEM;
-    }
-    toc[hdr.toc_length_decompressed] = '\0';
-    strm.avail_out                   = hdr.toc_length_decompressed;
-    strm.next_out                    = (unsigned char *)toc;
-    rc                               = inflateInit(&strm);
-    if (rc != Z_OK) {
-        cli_dbgmsg("cli_scanxar:inflateInit error %i \n", rc);
-        rc = CL_EFORMAT;
-        goto exit_toc;
-    }
-    rc = inflate(&strm, Z_SYNC_FLUSH);
-    if (rc != Z_OK && rc != Z_STREAM_END) {
-        inflateEnd(&strm);
-        cli_dbgmsg("cli_scanxar:inflate error %i \n", rc);
-        rc = CL_EFORMAT;
-        goto exit_toc;
-    }
-    rc = inflateEnd(&strm);
-    if (rc != Z_OK) {
-        cli_dbgmsg("cli_scanxar:inflateEnd error %i \n", rc);
-        rc = CL_EFORMAT;
-        goto exit_toc;
+    /* Check time and file-count limits before inflating. Size limits are
+     * enforced against the actual decompressed TOC length below. */
+    rc = cli_checklimits("cli_scanxar", ctx, 0, 0, 0);
+    if (rc != CL_SUCCESS) {
+        if (ctx->abort_scan || rc == CL_ETIMEOUT || rc == CL_EMAXFILES)
+            emax_reached(ctx);
+        return rc;
     }
 
-    if (hdr.toc_length_decompressed != strm.total_out) {
-        cli_dbgmsg("TOC decompress length %" PRIu64 " does not match amount decompressed %lu\n",
-                   hdr.toc_length_decompressed, strm.total_out);
-        toc[strm.total_out]         = '\0';
-        hdr.toc_length_decompressed = strm.total_out;
+    if (hdr.toc_length_compressed > SIZE_MAX) {
+        cli_dbgmsg("cli_scanxar: Compressed TOC length cannot be represented safely.\n");
+        return CL_EFORMAT;
+    }
+
+    /* Uncompress TOC */
+    {
+        const unsigned char *compressed_toc = fmap_need_off_once(ctx->fmap, hdr.size, (size_t)hdr.toc_length_compressed);
+
+        if (compressed_toc == NULL) {
+            cli_dbgmsg("cli_scanxar: fmap_need_off_once fails on TOC.\n");
+            return CL_EREAD;
+        }
+        rc = xar_inflate_toc(ctx, compressed_toc, (size_t)hdr.toc_length_compressed, &toc, &toc_length);
+    }
+    if (rc != CL_SUCCESS) {
+        if (ctx->abort_scan || rc == CL_ETIMEOUT || rc == CL_EMAXFILES || rc == CL_EMAXSIZE)
+            emax_reached(ctx);
+        return rc;
+    }
+
+    if (hdr.toc_length_decompressed != toc_length) {
+        cli_dbgmsg("TOC declared decompress length %" PRIu64 " does not match amount decompressed %zu\n",
+                   hdr.toc_length_decompressed, toc_length);
     }
 
     /* cli_dbgmsg("cli_scanxar: TOC xml:\n%s\n", toc); */
@@ -512,7 +624,7 @@ int cli_scanxar(cli_ctx *ctx)
 
     /* scan the xml */
     cli_dbgmsg("cli_scanxar: scanning xar TOC xml in memory.\n");
-    rc = cli_magic_scan_buff(toc, hdr.toc_length_decompressed, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+    rc = cli_magic_scan_buff(toc, toc_length, ctx, NULL, LAYER_ATTRIBUTES_NONE);
     if (rc != CL_SUCCESS) {
         goto exit_toc;
     }
@@ -523,7 +635,7 @@ int cli_scanxar(cli_ctx *ctx)
             cli_dbgmsg("cli_scanxar: Can't create temporary file for TOC.\n");
             goto exit_toc;
         }
-        if (cli_writen(fd, toc, hdr.toc_length_decompressed) == (size_t)-1) {
+        if (cli_writen(fd, toc, toc_length) == (size_t)-1) {
             cli_dbgmsg("cli_scanxar: cli_writen error writing TOC.\n");
             rc = CL_EWRITE;
             xar_cleanup_temp_file(ctx, fd, tmpname);
@@ -535,7 +647,7 @@ int cli_scanxar(cli_ctx *ctx)
             goto exit_toc;
     }
 
-    reader = xmlReaderForMemory(toc, hdr.toc_length_decompressed, "noname.xml", NULL, CLAMAV_MIN_XMLREADER_FLAGS);
+    reader = xmlReaderForMemory(toc, toc_length, "noname.xml", NULL, CLAMAV_MIN_XMLREADER_FLAGS);
     if (reader == NULL) {
         cli_dbgmsg("cli_scanxar: xmlReaderForMemory error for TOC\n");
         goto exit_toc;
@@ -550,9 +662,14 @@ int cli_scanxar(cli_ctx *ctx)
     /* Walk the TOC XML and extract files */
     fd      = -1;
     tmpname = NULL;
-    while (CL_SUCCESS == (rc = xar_get_toc_data_values(reader, &length, &offset, &size, &encoding,
-                                                       &a_cksum, &a_hash, &e_cksum, &e_hash))) {
+    while (1) {
+        rc = xar_get_toc_data_values(reader, &length, &offset, &size, &encoding,
+                                     &a_cksum, &a_hash, &e_cksum, &e_hash);
+        if (rc != CL_SUCCESS)
+            break;
+
         int do_extract_cksum = 1;
+        int maxfilesize_truncated = 0;
         unsigned char *blockp;
         void *a_sc, *e_sc;
         void *a_mc, *e_mc;
@@ -564,6 +681,13 @@ int cli_scanxar(cli_ctx *ctx)
             tmpname = NULL;
             if (rc != CL_SUCCESS)
                 goto exit_reader;
+        }
+
+        /* Do not create or extract another member after a file-count limit. */
+        rc = cli_checklimits("cli_scanxar", ctx, 0, 0, 0);
+        if (rc == CL_ETIMEOUT || rc == CL_EMAXFILES || ctx->abort_scan) {
+            emax_reached(ctx);
+            goto exit_reader;
         }
 
         at = offset + hdr.toc_length_compressed + hdr.size;
@@ -582,7 +706,11 @@ int cli_scanxar(cli_ctx *ctx)
 
         switch (encoding) {
             case CL_TYPE_GZ:
-                /* inflate gzip directly because file segments do not contain magic */
+            {
+                uint64_t out_size = 0;
+
+                /* Inflate XAR's zlib-wrapped deflate stream directly because file
+                 * segments do not contain magic. */
                 memset(&strm, 0, sizeof(strm));
                 if ((rc = inflateInit(&strm)) != Z_OK) {
                     cli_dbgmsg("cli_scanxar: InflateInit failed: %d\n", rc);
@@ -605,7 +733,9 @@ int cli_scanxar(cli_ctx *ctx)
                     at += bytes;
                     strm.avail_in = avail_in = bytes;
                     do {
-                        int inf, outsize = 0;
+                        cl_error_t limitret;
+                        int inf;
+                        size_t writelen;
                         unsigned char buff[FILEBUFF];
                         strm.avail_out = sizeof(buff);
                         strm.next_out  = buff;
@@ -619,17 +749,78 @@ int cli_scanxar(cli_ctx *ctx)
 
                         bytes = sizeof(buff) - strm.avail_out;
 
-                        if (e_hash_ctx != NULL)
-                            xar_hash_update(e_hash_ctx, buff, bytes, e_hash);
+                        if (out_size > UINT64_MAX - bytes) {
+                            cli_dbgmsg("cli_scanxar: decompressed output size overflow.\n");
+                            emax_reached(ctx);
+                            rc = CL_EMAXSIZE;
+                            break;
+                        }
 
-                        if (cli_writen(fd, buff, bytes) == (size_t)-1) {
+                        writelen = bytes;
+                        limitret = cli_checklimits("cli_scanxar", ctx, out_size + bytes, 0, 0);
+                        if (limitret == CL_EMAXSIZE) {
+                            /* This member will be truncated and not fully scanned. */
+                            emax_reached(ctx);
+
+                            uint64_t allowed = writelen;
+
+                            if (ctx->engine->maxfilesize) {
+                                uint64_t remaining = (out_size < ctx->engine->maxfilesize) ?
+                                                         (ctx->engine->maxfilesize - out_size) :
+                                                         0;
+                                if (remaining < allowed) {
+                                    allowed = remaining;
+                                    maxfilesize_truncated = 1;
+                                }
+                            }
+
+                            if (ctx->engine->maxscansize) {
+                                /* cli_checklimits() receives cumulative member output. */
+                                uint64_t remaining_scan =
+                                    (ctx->scansize < ctx->engine->maxscansize) ?
+                                        (ctx->engine->maxscansize - ctx->scansize) :
+                                        0;
+                                uint64_t remaining_output =
+                                    (out_size < remaining_scan) ? (remaining_scan - out_size) : 0;
+                                if (remaining_output < allowed)
+                                    allowed = remaining_output;
+                            }
+
+                            cli_dbgmsg("cli_scanxar: trimming gzip output to size limits (" STDu64
+                                       " vs " STDu64 ").\n",
+                                       out_size + bytes, out_size + allowed);
+                            writelen = (size_t)allowed;
+                            do_extract_cksum = 0;
+                        } else if (limitret != CL_CLEAN) {
+                            rc = limitret;
+                            break;
+                        }
+
+                        if (e_hash_ctx != NULL)
+                            xar_hash_update(e_hash_ctx, buff, writelen, e_hash);
+
+                        if (writelen && cli_writen(fd, buff, writelen) == (size_t)-1) {
                             cli_dbgmsg("cli_scanxar: cli_writen error file %s.\n", tmpname);
                             inflateEnd(&strm);
                             rc = CL_EWRITE;
                             goto exit_tmpfile;
                         }
-                        outsize += sizeof(buff) - strm.avail_out;
-                        if (cli_checklimits("cli_scanxar", ctx, outsize, 0, 0) != CL_CLEAN) {
+                        out_size += writelen;
+                        if (writelen != bytes) {
+                            /*
+                             * This member will not be scanned because it exceeded a
+                             * size limit. Reserve the bytes written against the
+                             * aggregate scan-size budget so subsequent members cannot
+                             * reuse the same MaxScanSize allowance.
+                             */
+                            if (ctx->engine->maxscansize) {
+                                if (ctx->scansize >= ctx->engine->maxscansize ||
+                                    out_size >= ctx->engine->maxscansize - ctx->scansize)
+                                    ctx->scansize = ctx->engine->maxscansize;
+                                else
+                                    ctx->scansize += out_size;
+                            }
+                            rc = CL_EMAXSIZE;
                             break;
                         }
                         if (inf == Z_STREAM_END) {
@@ -647,6 +838,7 @@ int cli_scanxar(cli_ctx *ctx)
 
                 inflateEnd(&strm);
                 break;
+            }
             case CL_TYPE_7Z:
 #define CLI_LZMA_OBUF_SIZE 1024 * 1024
 #define CLI_LZMA_HDR_SIZE LZMA_PROPS_SIZE + 8
@@ -800,6 +992,25 @@ int cli_scanxar(cli_ctx *ctx)
                 }
         } /* end of switch */
 
+        if (ctx->abort_scan || rc == CL_ETIMEOUT || rc == CL_EMAXFILES) {
+            emax_reached(ctx);
+            goto exit_tmpfile;
+        }
+
+        /* A truncated member is not scanned and therefore cannot consume a
+         * MaxFiles slot. Stop here so an archive cannot force repeated partial
+         * extractions of oversized members. */
+        if (maxfilesize_truncated) {
+            emax_reached(ctx);
+            goto exit_tmpfile;
+        }
+
+        if (rc == CL_EMAXSIZE && ctx->engine->maxscansize &&
+            ctx->scansize >= ctx->engine->maxscansize) {
+            emax_reached(ctx);
+            goto exit_tmpfile;
+        }
+
         if (a_hash_ctx != NULL) {
             xar_hash_final(a_hash_ctx, a_hash_result, a_hash);
             a_hash_ctx = NULL;
@@ -842,6 +1053,8 @@ int cli_scanxar(cli_ctx *ctx)
 
             rc = cli_magic_scan_desc(fd, tmpname, ctx, NULL, LAYER_ATTRIBUTES_NONE); /// TODO: collect file names in xar_get_toc_data_values()
             if (rc != CL_SUCCESS) {
+                if (ctx->abort_scan || rc == CL_ETIMEOUT || rc == CL_EMAXFILES || rc == CL_EMAXSIZE)
+                    emax_reached(ctx);
                 goto exit_tmpfile;
             }
         }

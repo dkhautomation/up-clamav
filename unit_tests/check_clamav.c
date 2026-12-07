@@ -6,16 +6,24 @@
 
 #include <stdlib.h>
 #include <limits.h>
+#include <inttypes.h>
+#include <stdint.h>
 #include <fcntl.h>
 #include <string.h>
 #include <check.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <dirent.h>
+#include <zlib.h>
+#if HAVE_UNISTD_H
+#include <unistd.h>
+#endif
 #ifdef HAVE_SYS_MMAN_H
 #include <sys/mman.h>
 #endif
 
 #include <libxml/parser.h>
+#include <openssl/evp.h>
 
 #include "platform.h"
 
@@ -27,8 +35,13 @@
 #include "dsig.h"
 #include "fpu.h"
 #include "entconv.h"
+#include "actions.h"
 
 #include "checks.h"
+
+#ifdef CL_THREAD_SAFE
+#include <pthread.h>
+#endif
 
 static int fpu_words = FPU_ENDIAN_INITME;
 #define NO_FPU_ENDIAN (fpu_words == FPU_ENDIAN_UNKNOWN)
@@ -299,6 +312,148 @@ START_TEST(test_cl_scanfile_allscan)
 }
 END_TEST
 
+START_TEST(test_xar_incomplete_scan_is_not_clean_cached)
+{
+    const char *virname = NULL;
+    const char *member_path = OBJDIR PATHSEP "input" PATHSEP "clamav_hdb_scanfiles" PATHSEP "clam.exe";
+    char xar_path[PATH_MAX];
+    char toc[8192];
+    unsigned char header[28] = {0};
+    unsigned char *member = NULL;
+    unsigned char *compressed_toc = NULL;
+    size_t member_size;
+    uLong zlib_toc_size;
+    uLongf compressed_toc_size;
+    unsigned long scanned = 0;
+    size_t toc_size;
+    uint64_t compressed_toc_length_field, toc_length_field;
+    long long original_maxfiles, original_maxfilesize;
+    int i, toc_length, added;
+    long xar_length;
+    FILE *member_file = NULL, *xar_file = NULL;
+    struct cl_scan_options options;
+    int ret;
+
+    member_file = fopen(member_path, "rb");
+    ck_assert_msg(member_file != NULL, "open %s", member_path);
+    ck_assert_msg(fseek(member_file, 0, SEEK_END) == 0, "seek %s", member_path);
+    long member_length = ftell(member_file);
+    ck_assert_msg(member_length > 0, "empty %s", member_path);
+    ck_assert_msg(fseek(member_file, 0, SEEK_SET) == 0, "rewind %s", member_path);
+    member_size = (size_t)member_length;
+    member = malloc(member_size);
+    ck_assert_msg(member != NULL, "allocate XAR member");
+    ck_assert_msg(fread(member, 1, member_size, member_file) == member_size, "read %s", member_path);
+    fclose(member_file);
+    member_file = NULL;
+
+    toc_length = snprintf(toc, sizeof(toc), "<xar><toc>");
+    ck_assert_msg(toc_length > 0 && (size_t)toc_length < sizeof(toc), "start XAR TOC");
+    for (i = 0; i < 20; i++) {
+        added = snprintf(toc + toc_length, sizeof(toc) - (size_t)toc_length,
+                         "<file><name>clean%d.txt</name><type>file</type><data>"
+                         "<length>5</length><offset>%d</offset><size>5</size>"
+                         "</data></file>", i, i * 5);
+        ck_assert_msg(added > 0 && (size_t)added < sizeof(toc) - (size_t)toc_length,
+                      "append clean member to XAR TOC");
+        toc_length += added;
+    }
+    added = snprintf(toc + toc_length, sizeof(toc) - (size_t)toc_length,
+                     "<file><name>clam.exe</name><type>file</type><data>"
+                     "<length>%" PRIu64 "</length><offset>100</offset><size>%" PRIu64 "</size>"
+                     "</data></file></toc></xar>", (uint64_t)member_size, (uint64_t)member_size);
+    ck_assert_msg(added > 0 && (size_t)added < sizeof(toc) - (size_t)toc_length,
+                  "append signature member to XAR TOC");
+    toc_length += added;
+    toc_size = (size_t)toc_length;
+    ck_assert_msg(toc_size <= ULONG_MAX, "XAR TOC exceeds zlib input length type");
+    zlib_toc_size     = (uLong)toc_size;
+    compressed_toc_size = compressBound(zlib_toc_size);
+    ck_assert_msg((uint64_t)compressed_toc_size <= (uint64_t)SIZE_MAX,
+                  "compressed XAR TOC exceeds size_t");
+    compressed_toc = malloc((size_t)compressed_toc_size);
+    ck_assert_msg(compressed_toc != NULL, "allocate compressed XAR TOC");
+    ck_assert_msg(compress(compressed_toc, &compressed_toc_size,
+                           (const Bytef *)toc, zlib_toc_size) == Z_OK,
+                  "compress XAR TOC");
+
+    /* XAR's header fields are big-endian. */
+    header[0] = 0x78; header[1] = 0x61; header[2] = 0x72; header[3] = 0x21;
+    header[5] = 28;
+    compressed_toc_length_field = (uint64_t)compressed_toc_size;
+    toc_length_field            = (uint64_t)toc_size;
+    for (i = 0; i < 8; i++) {
+        header[8 + i]  = (unsigned char)(compressed_toc_length_field >> (56 - 8 * i));
+        header[16 + i] = (unsigned char)(toc_length_field >> (56 - 8 * i));
+    }
+
+    snprintf(xar_path, sizeof(xar_path), "%s" PATHSEP "xar-cache-regression.xar", OBJDIR);
+    xar_file = fopen(xar_path, "wb");
+    ck_assert_msg(xar_file != NULL, "create %s", xar_path);
+    ck_assert_msg(fwrite(header, 1, sizeof(header), xar_file) == sizeof(header), "write XAR header");
+    ck_assert_msg(fwrite(compressed_toc, 1, (size_t)compressed_toc_size, xar_file) == (size_t)compressed_toc_size,
+                  "write compressed XAR TOC");
+    for (i = 0; i < 20; i++)
+        ck_assert_msg(fwrite("clean", 1, 5, xar_file) == 5, "write clean XAR member %d", i);
+    ck_assert_msg(fwrite(member, 1, member_size, xar_file) == member_size, "write second XAR member");
+    ck_assert_msg(fflush(xar_file) == 0, "flush %s", xar_path);
+    xar_length = ftell(xar_file);
+    ck_assert_msg(xar_length > 0, "get XAR fixture size");
+    ck_assert_msg(fclose(xar_file) == 0, "close %s", xar_path);
+    xar_file = NULL;
+    free(compressed_toc);
+    free(member);
+
+    memset(&options, 0, sizeof(options));
+    options.parse |= ~0;
+    original_maxfiles = cl_engine_get_num(g_engine, CL_ENGINE_MAX_FILES, NULL);
+    original_maxfilesize = cl_engine_get_num(g_engine, CL_ENGINE_MAX_FILESIZE, NULL);
+    ck_assert_msg(original_maxfiles >= 0 && original_maxfilesize >= 0,
+                  "read original engine limits");
+
+    /* MaxFiles allows the first member but blocks later members, so this
+     * incomplete archive result must not be cached as clean. */
+    ck_assert_msg(cl_engine_set_num(g_engine, CL_ENGINE_MAX_FILES, 2) == CL_SUCCESS,
+                  "set low MaxFiles");
+    ret = cl_scanfile(xar_path, &virname, &scanned, g_engine, &options);
+    ck_assert_msg(ret == CL_CLEAN, "first constrained XAR scan: %s", cl_strerror(ret));
+
+    ck_assert_msg(cl_engine_set_num(g_engine, CL_ENGINE_MAX_FILES, 100) == CL_SUCCESS,
+                  "raise MaxFiles");
+    ck_assert_msg(cl_engine_get_num(g_engine, CL_ENGINE_MAX_FILES, NULL) == 100,
+                  "MaxFiles update did not take effect");
+    virname = NULL;
+    scanned = 0;
+    ret = cl_scanfile(xar_path, &virname, &scanned, g_engine, &options);
+    ck_assert_msg(ret == CL_VIRUS, "second XAR scan should detect skipped member: %s", cl_strerror(ret));
+    ck_assert_msg(virname && !strcmp(virname, "ClamAV-Test-File.UNOFFICIAL"),
+                  "virusname: %s", virname ? virname : "(null)");
+
+    /* The archive itself fits MaxFileSize, but the expanded TOC does not.
+     * Relaxing the limit on this same engine must rescan the XAR and detect
+     * the member instead of reusing a clean-cache result. */
+    ck_assert_msg(cl_engine_set_num(g_engine, CL_ENGINE_MAX_FILESIZE, xar_length) == CL_SUCCESS,
+                  "set TOC-limiting MaxFileSize");
+    ret = cl_scanfile(xar_path, &virname, &scanned, g_engine, &options);
+    ck_assert_msg(ret == CL_CLEAN, "TOC-limited XAR scan: %s", cl_strerror(ret));
+
+    ck_assert_msg(cl_engine_set_num(g_engine, CL_ENGINE_MAX_FILESIZE, 1024 * 1024) == CL_SUCCESS,
+                  "raise MaxFileSize");
+    virname = NULL;
+    scanned = 0;
+    ret = cl_scanfile(xar_path, &virname, &scanned, g_engine, &options);
+    ck_assert_msg(ret == CL_VIRUS, "TOC-limit-relaxed XAR scan should detect skipped member: %s",
+                  cl_strerror(ret));
+    ck_assert_msg(virname && !strcmp(virname, "ClamAV-Test-File.UNOFFICIAL"),
+                  "virusname: %s", virname ? virname : "(null)");
+    ck_assert_msg(cl_engine_set_num(g_engine, CL_ENGINE_MAX_FILES, original_maxfiles) == CL_SUCCESS,
+                  "restore MaxFiles");
+    ck_assert_msg(cl_engine_set_num(g_engine, CL_ENGINE_MAX_FILESIZE, original_maxfilesize) == CL_SUCCESS,
+                  "restore MaxFileSize");
+    cli_unlink(xar_path);
+}
+END_TEST
+
 START_TEST(test_cl_scanfile_callback)
 {
     const char *virname = NULL;
@@ -533,10 +688,161 @@ START_TEST(test_cl_strerror)
 }
 END_TEST
 
+#ifndef _WIN32
+START_TEST(test_action_setup_quarantine_lock_uses_validated_directory_handle)
+{
+    char *parent_dir          = NULL;
+    char *validated_path      = NULL;
+    char *validated_saved     = NULL;
+    char *replacement_lock    = NULL;
+    char *lockname            = NULL;
+    int validated_fd          = -1;
+    struct stat lock_stat     = {0};
+
+    parent_dir = cli_gentemp(NULL);
+    ck_assert_msg(NULL != parent_dir, "cli_gentemp failed");
+    ck_assert_msg(0 == mkdir(parent_dir, 0700), "mkdir(%s) failed", parent_dir);
+
+    validated_path = cli_newfilepath(parent_dir, "quarantine");
+    validated_saved = cli_newfilepath(parent_dir, "quarantine-original");
+    ck_assert_msg((NULL != validated_path) && (NULL != validated_saved), "Failed to allocate quarantine paths");
+
+    ck_assert_msg(0 == mkdir(validated_path, 0700), "mkdir(%s) failed", validated_path);
+
+    validated_fd = open(validated_path, O_RDONLY | O_NOFOLLOW);
+    ck_assert_msg(-1 != validated_fd, "open(%s) failed: %s", validated_path, strerror(errno));
+
+    ck_assert_msg(0 == rename(validated_path, validated_saved), "rename(%s, %s) failed: %s",
+                  validated_path, validated_saved, strerror(errno));
+    ck_assert_msg(0 == mkdir(validated_path, 0700), "mkdir(%s) replacement failed: %s",
+                  validated_path, strerror(errno));
+
+    ck_assert_msg(0 == action_setup_quarantine_lock_at(validated_fd, validated_path, &lockname),
+                  "action_setup_quarantine_lock_at failed");
+    ck_assert_msg(NULL != lockname, "action_setup_quarantine_lock_at did not return a lock name");
+
+    ck_assert_msg(0 == fstatat(validated_fd, lockname, &lock_stat, AT_SYMLINK_NOFOLLOW),
+                  "fstatat(validated_fd, %s) failed: %s", lockname, strerror(errno));
+    ck_assert_msg(S_ISREG(lock_stat.st_mode), "Expected quarantine lock to be a regular file");
+
+    replacement_lock = cli_newfilepath(validated_path, lockname);
+    ck_assert_msg(NULL != replacement_lock, "Failed to allocate replacement lock path");
+    ck_assert_msg(0 != access(replacement_lock, F_OK),
+                  "Lock file was created in the replacement quarantine path");
+
+    ck_assert_msg(0 == unlinkat(validated_fd, lockname, 0), "unlinkat(validated_fd, %s) failed: %s",
+                  lockname, strerror(errno));
+    free(lockname);
+    lockname = NULL;
+
+    close(validated_fd);
+    validated_fd = -1;
+
+    cli_rmdirs(parent_dir);
+    free(replacement_lock);
+    free(validated_saved);
+    free(validated_path);
+    free(parent_dir);
+}
+END_TEST
+
+START_TEST(test_action_source_open_relative_path_stores_absolute_action_path)
+{
+    char *parent_dir = NULL;
+    char *file_path  = NULL;
+    int fd           = -1;
+    action_source_t source;
+
+    action_source_init(&source);
+
+    parent_dir = cli_gentemp(".");
+    ck_assert_msg(NULL != parent_dir, "cli_gentemp failed");
+    ck_assert_msg(0 == mkdir(parent_dir, 0700), "mkdir(%s) failed: %s", parent_dir, strerror(errno));
+
+    file_path = cli_newfilepath(parent_dir, "payload");
+    ck_assert_msg(NULL != file_path, "Failed to allocate payload path");
+
+    fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0600);
+    ck_assert_msg(-1 != fd, "open(%s) failed: %s", file_path, strerror(errno));
+    ck_assert_msg(4 == write(fd, "test", 4), "write(%s) failed: %s", file_path, strerror(errno));
+    close(fd);
+    fd = -1;
+
+    ck_assert_msg(CL_SUCCESS == action_source_open(file_path, &source),
+                  "action_source_open(%s) failed", file_path);
+    ck_assert_msg(NULL != source.action_path, "action_source_open did not populate action_path");
+    ck_assert_msg('/' == source.action_path[0],
+                  "Expected absolute action_path for relative source path, got '%s'", source.action_path);
+
+    action_source_close(&source);
+
+    ck_assert_msg(0 == unlink(file_path), "unlink(%s) failed: %s", file_path, strerror(errno));
+    free(file_path);
+    file_path = NULL;
+    ck_assert_msg(0 == rmdir(parent_dir), "rmdir(%s) failed: %s", parent_dir, strerror(errno));
+    free(parent_dir);
+    parent_dir = NULL;
+}
+END_TEST
+
+START_TEST(test_action_source_open_path_rejects_replaced_symlink)
+{
+    char *parent_dir       = NULL;
+    char *file_path        = NULL;
+    char *replacement_path = NULL;
+    char *resolved_path    = NULL;
+    int fd                 = -1;
+    action_source_t source;
+
+    action_source_init(&source);
+
+    parent_dir = cli_gentemp(NULL);
+    ck_assert_msg(NULL != parent_dir, "cli_gentemp failed");
+    ck_assert_msg(0 == mkdir(parent_dir, 0700), "mkdir(%s) failed: %s", parent_dir, strerror(errno));
+
+    file_path = cli_newfilepath(parent_dir, "payload");
+    replacement_path = cli_newfilepath(parent_dir, "replacement");
+    ck_assert_msg((NULL != file_path) && (NULL != replacement_path), "Failed to allocate test paths");
+
+    fd = open(file_path, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0600);
+    ck_assert_msg(-1 != fd, "open(%s) failed: %s", file_path, strerror(errno));
+    ck_assert_msg(7 == write(fd, "payload", 7), "write(%s) failed: %s", file_path, strerror(errno));
+    close(fd);
+    fd = -1;
+
+    ck_assert_msg(CL_SUCCESS == cli_realpath(file_path, &resolved_path),
+                  "cli_realpath(%s) failed", file_path);
+
+    fd = open(replacement_path, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0600);
+    ck_assert_msg(-1 != fd, "open(%s) failed: %s", replacement_path, strerror(errno));
+    ck_assert_msg(11 == write(fd, "replacement", 11), "write(%s) failed: %s", replacement_path, strerror(errno));
+    close(fd);
+    fd = -1;
+
+    ck_assert_msg(0 == unlink(file_path), "unlink(%s) failed: %s", file_path, strerror(errno));
+    ck_assert_msg(0 == symlink(replacement_path, file_path), "symlink(%s, %s) failed: %s",
+                  replacement_path, file_path, strerror(errno));
+
+    ck_assert_msg(CL_SUCCESS != action_source_open_path(file_path, resolved_path, &source),
+                  "action_source_open_path accepted a resolved path that had been replaced by a symlink");
+
+    action_source_close(&source);
+
+    ck_assert_msg(0 == unlink(file_path), "unlink(%s) symlink failed: %s", file_path, strerror(errno));
+    ck_assert_msg(0 == unlink(replacement_path), "unlink(%s) failed: %s", replacement_path, strerror(errno));
+    free(resolved_path);
+    free(replacement_path);
+    free(file_path);
+    ck_assert_msg(0 == rmdir(parent_dir), "rmdir(%s) failed: %s", parent_dir, strerror(errno));
+    free(parent_dir);
+}
+END_TEST
+#endif
+
 static char **testfiles     = NULL;
 static unsigned testfiles_n = 0;
 
-static const int expected_testfiles = 60;
+static const int expected_testfiles = 89;
 
 static unsigned skip_files(void)
 {
@@ -1324,6 +1630,11 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_cl, test_cl_statchkdir);
     tcase_add_test(tc_cl, test_cl_settempdir);
     tcase_add_test(tc_cl, test_cl_strerror);
+#ifndef _WIN32
+    tcase_add_test(tc_cl, test_action_setup_quarantine_lock_uses_validated_directory_handle);
+    tcase_add_test(tc_cl, test_action_source_open_relative_path_stores_absolute_action_path);
+    tcase_add_test(tc_cl, test_action_source_open_path_rejects_replaced_symlink);
+#endif
 
     suite_add_tcase(s, tc_cl_scan);
     tcase_add_checked_fixture(tc_cl_scan, engine_setup, engine_teardown);
@@ -1335,6 +1646,7 @@ static Suite *test_cl_suite(void)
     tcase_add_loop_test(tc_cl_scan, test_cl_scandesc_allscan, 0, expect);
     tcase_add_loop_test(tc_cl_scan, test_cl_scanfile, 0, expect);
     tcase_add_loop_test(tc_cl_scan, test_cl_scanfile_allscan, 0, expect);
+    tcase_add_test(tc_cl_scan, test_xar_incomplete_scan_is_not_clean_cached);
     tcase_add_loop_test(tc_cl_scan, test_cl_scandesc_callback, 0, expect);
     tcase_add_loop_test(tc_cl_scan, test_cl_scandesc_callback_allscan, 0, expect);
     tcase_add_loop_test(tc_cl_scan, test_cl_scanfile_callback, 0, expect);
@@ -1531,6 +1843,190 @@ START_TEST(test_sha2_256)
     ck_assert_msg(!memcmp(h_sha2_256, res256[2], sizeof(h_sha2_256)), "sha2-256 test vector #3 failed");
 }
 END_TEST
+
+START_TEST(test_hash_md5_sha1)
+{
+    /* The incremental cl_hash_* API is routed through the shared EVP_MD cache
+     * by this change; verify it still returns correct MD5/SHA1 digests for the
+     * "abc" vectors. These algorithms must remain available through the
+     * private non-FIPS context even when the default context enables FIPS. */
+    static const uint8_t abc[]                    = {'a', 'b', 'c'};
+    static const uint8_t md5_abc[MD5_HASH_SIZE]   = {
+        0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0,
+        0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72};
+    static const uint8_t sha1_abc[SHA1_HASH_SIZE] = {
+        0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
+        0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d};
+    uint8_t out[SHA256_HASH_SIZE];
+    void *ctx;
+
+    ctx = cl_hash_init("md5");
+    ck_assert_msg(NULL != ctx, "cl_hash_init(md5) failed");
+    ck_assert_msg(0 == cl_update_hash(ctx, abc, sizeof(abc)), "cl_update_hash(md5) failed");
+    ck_assert_msg(0 == cl_finish_hash(ctx, out), "cl_finish_hash(md5) failed");
+    ck_assert_msg(!memcmp(out, md5_abc, MD5_HASH_SIZE), "md5(\"abc\") mismatch");
+
+    ctx = cl_hash_init("sha1");
+    ck_assert_msg(NULL != ctx, "cl_hash_init(sha1) failed");
+    ck_assert_msg(0 == cl_update_hash(ctx, abc, sizeof(abc)), "cl_update_hash(sha1) failed");
+    ck_assert_msg(0 == cl_finish_hash(ctx, out), "cl_finish_hash(sha1) failed");
+    ck_assert_msg(!memcmp(out, sha1_abc, SHA1_HASH_SIZE), "sha1(\"abc\") mismatch");
+
+    ctx = cl_hash_init("sha2-256");
+    ck_assert_msg(NULL != ctx, "cl_hash_init(sha2-256) failed");
+    ck_assert_msg(0 == cl_update_hash(ctx, abc, sizeof(abc)), "cl_update_hash(sha2-256) failed");
+    ck_assert_msg(0 == cl_finish_hash(ctx, out), "cl_finish_hash(sha2-256) failed");
+    ck_assert_msg(!memcmp(out, res256[0], SHA256_HASH_SIZE), "sha2-256(\"abc\") mismatch");
+}
+END_TEST
+
+#if defined(C_LINUX) && OPENSSL_VERSION_MAJOR >= 3
+START_TEST(test_hash_md5_fetch_failure)
+{
+    static const uint8_t abc[] = {'a', 'b', 'c'};
+    void *ctx;
+    uint8_t out[SHA256_HASH_SIZE];
+    unsigned i;
+
+    if (NULL == getenv("CLAMAV_TEST_MD5_FETCH_FAILURE")) {
+        return;
+    }
+
+    /* Repeatedly exercise the failure path so a per-attempt context leak is
+     * visible under Valgrind or LeakSanitizer. */
+    for (i = 0; i < 10000; i++) {
+        ck_assert_msg(NULL == cl_hash_init("md5"),
+                      "cl_hash_init(md5) unexpectedly succeeded when EVP_MD_fetch was forced to fail");
+    }
+
+    ctx = cl_hash_init("sha2-256");
+    ck_assert_msg(NULL != ctx, "cl_hash_init(sha2-256) failed while only MD5 fetches were disabled");
+    ck_assert_msg(0 == cl_update_hash(ctx, abc, sizeof(abc)), "cl_update_hash(sha2-256) failed");
+    ck_assert_msg(0 == cl_finish_hash(ctx, out), "cl_finish_hash(sha2-256) failed");
+    ck_assert_msg(!memcmp(out, res256[0], SHA256_HASH_SIZE), "sha2-256(\"abc\") mismatch");
+}
+END_TEST
+
+static bool hash_error_callback_called = false;
+static bool hash_error_callback_failed = false;
+
+static void hash_error_reentrant_callback(enum cl_msg severity, const char *fullmsg, const char *msg, void *context)
+{
+    void *ctx;
+
+    UNUSEDPARAM(fullmsg);
+    UNUSEDPARAM(msg);
+    UNUSEDPARAM(context);
+
+    if (CL_MSG_ERROR != severity || hash_error_callback_called) {
+        return;
+    }
+    hash_error_callback_called = true;
+
+    /* Permit the callback's nested bypass request to create the context. If
+     * the outer diagnostic is emitted while md_cache_mutex is held, this call
+     * deadlocks trying to acquire the same mutex. */
+    unsetenv("CLAMAV_TEST_OSSL_LIBCTX_FAILURE");
+    ctx = cl_hash_init("sha2-256");
+    if (NULL == ctx) {
+        hash_error_callback_failed = true;
+        return;
+    }
+    cl_hash_destroy(ctx);
+}
+
+/* libclamav does not expose its default message callback, so a test that
+ * replaces it cannot put the original back. This stand-in does what the
+ * default does: print the message to stderr. */
+static void hash_error_print_callback(enum cl_msg severity, const char *fullmsg, const char *msg, void *context)
+{
+    UNUSEDPARAM(severity);
+    UNUSEDPARAM(msg);
+    UNUSEDPARAM(context);
+
+    fputs(fullmsg, stderr);
+}
+
+START_TEST(test_hash_libctx_failure)
+{
+    void *ctx;
+
+    if (NULL == getenv("CLAMAV_TEST_OSSL_LIBCTX_FAILURE")) {
+        return;
+    }
+
+    hash_error_callback_called = false;
+    hash_error_callback_failed = false;
+    cl_set_clcb_msg(hash_error_reentrant_callback);
+
+    ctx = cl_hash_init("md5");
+
+    /* Take the reentrant callback back out before any assertion can end the
+     * test, so it cannot swallow error messages from the tests that follow. */
+    cl_set_clcb_msg(hash_error_print_callback);
+
+    ck_assert_msg(NULL == ctx,
+                  "cl_hash_init(md5) returned a context after OSSL_LIB_CTX_new failed");
+    ck_assert_msg(hash_error_callback_called, "digest-cache failure did not invoke the message callback");
+    ck_assert_msg(!hash_error_callback_failed, "hashing from the message callback failed");
+}
+END_TEST
+#endif
+
+#ifdef CL_THREAD_SAFE
+#define HASH_TS_THREADS 8
+#define HASH_TS_ITERS 2000
+struct hash_ts_arg {
+    const uint8_t *expect; /* sha2-256("abc") == res256[0] */
+    int failed;
+};
+static void *hash_ts_worker(void *arg)
+{
+    struct hash_ts_arg *a      = (struct hash_ts_arg *)arg;
+    static const uint8_t abc[] = {'a', 'b', 'c'};
+    uint8_t out[SHA256_HASH_SIZE];
+    unsigned i;
+
+    for (i = 0; i < HASH_TS_ITERS; i++) {
+        void *ctx = cl_hash_init("sha2-256");
+        if (NULL == ctx) {
+            a->failed = 1;
+            return NULL;
+        }
+        cl_update_hash(ctx, abc, sizeof(abc));
+        cl_finish_hash(ctx, out);
+        if (0 != memcmp(out, a->expect, SHA256_HASH_SIZE)) {
+            a->failed = 1;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+START_TEST(test_hash_cache_threadsafe)
+{
+    /* Concurrently hammer cl_hash_init() to exercise the process-global EVP_MD
+     * cache added by the per-hash provider-fetch fix, catching races on the
+     * cache and its mutex (run under Valgrind/TSan in CI). */
+    pthread_t th[HASH_TS_THREADS];
+    struct hash_ts_arg args[HASH_TS_THREADS];
+    int i, failed = 0;
+
+    for (i = 0; i < HASH_TS_THREADS; i++) {
+        args[i].expect = res256[0];
+        args[i].failed = 0;
+        ck_assert_msg(0 == pthread_create(&th[i], NULL, hash_ts_worker, &args[i]),
+                      "pthread_create failed");
+    }
+    for (i = 0; i < HASH_TS_THREADS; i++) {
+        pthread_join(th[i], NULL);
+        if (args[i].failed)
+            failed = 1;
+    }
+    ck_assert_msg(0 == failed, "concurrent cl_hash_init(sha2-256) returned a wrong digest or NULL context");
+}
+END_TEST
+#endif
 
 START_TEST(test_sanitize_path)
 {
@@ -1870,6 +2366,10 @@ static Suite *test_cli_suite(void)
     TCase *tc_cli_others   = tcase_create("byteorder_macros");
     TCase *tc_cli_dsig     = tcase_create("digital signatures");
     TCase *tc_cli_assorted = tcase_create("assorted functions");
+#if defined(C_LINUX) && OPENSSL_VERSION_MAJOR >= 3
+    TCase *tc_cli_hash_fetch_failure  = tcase_create("hash fetch failure");
+    TCase *tc_cli_hash_libctx_failure = tcase_create("hash library context failure");
+#endif
 
     suite_add_tcase(s, tc_cli_others);
     tcase_add_checked_fixture(tc_cli_others, data_setup, data_teardown);
@@ -1880,6 +2380,17 @@ static Suite *test_cli_suite(void)
     suite_add_tcase(s, tc_cli_dsig);
     tcase_add_loop_test(tc_cli_dsig, test_cli_dsig, 0, dsig_tests_cnt);
     tcase_add_test(tc_cli_dsig, test_sha2_256);
+    tcase_add_test(tc_cli_dsig, test_hash_md5_sha1);
+#ifdef CL_THREAD_SAFE
+    tcase_add_test(tc_cli_dsig, test_hash_cache_threadsafe);
+#endif
+
+#if defined(C_LINUX) && OPENSSL_VERSION_MAJOR >= 3
+    suite_add_tcase(s, tc_cli_hash_fetch_failure);
+    tcase_add_test(tc_cli_hash_fetch_failure, test_hash_md5_fetch_failure);
+    suite_add_tcase(s, tc_cli_hash_libctx_failure);
+    tcase_add_test(tc_cli_hash_libctx_failure, test_hash_libctx_failure);
+#endif
 
     suite_add_tcase(s, tc_cli_assorted);
     tcase_add_test(tc_cli_assorted, test_sanitize_path);
